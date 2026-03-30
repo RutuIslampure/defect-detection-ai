@@ -1,0 +1,386 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>AI-Based Defect Detection in Manufacturing</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+
+  <!-- Single module script containing corrected & merged frontend + Firestore logic -->
+  <script type="module">
+    // ---------- Firebase & Firestore imports ----------
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/11.0.1/firebase-app.js";
+    import { getAuth, signInAnonymously, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.0.1/firebase-auth.js";
+    import {
+      getFirestore,
+      collection,
+      addDoc,
+      onSnapshot,
+      query,
+      serverTimestamp,
+    } from "https://www.gstatic.com/firebasejs/11.0.1/firebase-firestore.js";
+
+    // ---------- CONFIG - REPLACE THESE VALUES ----------
+    // Put your Gemini API key here
+const API_KEY = "AIzaSyAu2GoYjOLeHd5aMz08fAgWjnvtQAGnhmg"; // <<< replace
+    // Build API url (do not include quotes inside)
+const API_URL = `https://generativelanguage.googleapis.com/v1/models/gemini-2.5-flash:generateContent?key=${API_KEY}`;
+
+    // Put your Firebase config here (replace values below)
+    const firebaseConfig = {
+      apiKey: "AIzaSyDTR8dMsoI0ZAZZFhvYDpIjTt0IGYw1_hU", // <<< REPLACE
+  authDomain: "defect-detection-e75a0.firebaseapp.com", // <<< REPLACE
+  projectId: "defect-detection-e75a0", // <<< REPLACE
+// ... (rest of the config)
+    };
+    // --------------------------------------------------
+
+    // Global state
+    let app, db, auth;
+    let userId = null;
+    let isAuthReady = false;
+    let uploadedImageBase64 = null;
+
+    // External reference link
+    const QUALITY_STANDARD_URL = "https://www.iso.org/iso-9001-quality-management.html";
+
+    // ---------- Initialization ----------
+    async function initializeFirebase() {
+      try {
+        app = initializeApp(firebaseConfig);
+        db = getFirestore(app);
+        auth = getAuth(app);
+
+        // Sign in anonymously
+        await signInAnonymously(auth);
+
+        // Listen for auth state changes
+        onAuthStateChanged(auth, (user) => {
+          if (user) {
+            userId = user.uid;
+            document.getElementById("user-id-display").textContent = `User ID: ${userId}`;
+            isAuthReady = true;
+            setupDefectListener();
+          } else {
+            // Not signed in (shouldn't happen for anonymous sign-in success)
+            document.getElementById("user-id-display").textContent = "User ID: N/A";
+            isAuthReady = false;
+          }
+        });
+      } catch (err) {
+        console.error("Firebase init error:", err);
+        const out = document.getElementById("results-output");
+        if (out) out.innerHTML = `<p class="text-red-400">Error initializing Firebase: ${err.message}</p>`;
+      }
+    }
+
+    // ---------- Firestore helpers ----------
+    function getCollectionPath() {
+      // ensure userId exists before calling this
+      return `/artifacts/default-app/users/${userId}/defect_records`;
+    }
+
+    async function saveDefectRecord(itemName, defectDescription, aiText, status, action, probability) {
+      if (!db || !userId) {
+        console.warn("Cannot save record: db or userId missing.");
+        return;
+      }
+
+      try {
+        const recordRef = collection(db, getCollectionPath());
+        await addDoc(recordRef, {
+          productName: itemName,
+          description: defectDescription,
+          aiReport: aiText,
+          status,
+          action,
+          probability,
+          timestamp: serverTimestamp()
+        });
+      } catch (error) {
+        console.error("Error saving to Firestore:", error);
+      }
+    }
+
+    function setupDefectListener() {
+      if (!db || !userId) return;
+      try {
+        const q = query(collection(db, getCollectionPath()));
+        onSnapshot(q, (snapshot) => {
+          const records = [];
+          snapshot.forEach((d) => records.push({ id: d.id, ...d.data() }));
+          // sort newest first
+          records.sort((a, b) => (b.timestamp?.toMillis() || 0) - (a.timestamp?.toMillis() || 0));
+          renderDefectHistory(records);
+        }, (err) => {
+          console.error("Snapshot error:", err);
+          document.getElementById("history-list").innerHTML = `<p class="text-red-400 text-center">Error loading history.</p>`;
+        });
+      } catch (err) {
+        console.error("setupDefectListener:", err);
+      }
+    }
+
+    function renderDefectHistory(records) {
+      const list = document.getElementById("history-list");
+      if (!list) return;
+      if (!records.length) {
+        list.innerHTML = `<p class="text-gray-400 text-center py-4">No history yet.</p>`;
+        return;
+      }
+      list.innerHTML = records.map(r => {
+        const date = r.timestamp ? new Date(r.timestamp.toMillis()).toLocaleString() : "N/A";
+        const color = r.status === "DETECTED" ? "bg-red-600" : (r.status === "NO DEFECT" || r.status === "PASS" ? "bg-green-600" : "bg-yellow-600");
+        return `
+          <div class="p-4 bg-gray-700 rounded-lg mb-3 border-l-4 border-sky-500">
+            <div class="flex justify-between items-center mb-2">
+              <h4 class="text-lg font-semibold">${escapeHtml(r.productName || "Unknown")}</h4>
+              <span class="text-xs text-gray-400">${date}</span>
+            </div>
+            <p class="text-gray-300 text-sm italic">${escapeHtml(r.description || "")}</p>
+            <div class="mt-2 flex space-x-2 text-xs">
+              <span class="${color} text-white px-2 py-0.5 rounded-full">Status: ${escapeHtml(r.status || "")}</span>
+              <span class="bg-gray-600 text-sky-300 px-2 py-0.5 rounded-full">Action: ${escapeHtml(r.action || "")}</span>
+              <span class="bg-gray-600 text-gray-300 px-2 py-0.5 rounded-full">Prob: ${escapeHtml(r.probability || "")}</span>
+            </div>
+          </div>`;
+      }).join("");
+    }
+
+    // ---------- Utility: parse AI text into structured fields ----------
+    // ---------- Utility: parse AI text into structured fields ----------
+// Locate and replace this function in your script:
+// ---------- Utility: parse AI text into structured fields (SIMPLIFIED FIX) ----------
+function parseDefectData(text) {
+  // Helper function to extract a value based on a bold label
+  const extractValue = (label) => {
+    // Regex: Look for the bold label, a colon, any number of spaces/newlines,
+    // then capture all characters up to the next bold label or the end of the text.
+    const regex = new RegExp(`\\*\\*${label}:\\*\\*\\s*(.*?)(?=\\*{2}[A-Z]|^)`, 'is');
+    const match = text.match(regex);
+    
+    if (!match) return null;
+    
+    // Clean up the captured value by removing leading/trailing whitespace and bold markers
+    let value = match[1].trim().replaceAll('**', '').replaceAll('[', '').replaceAll(']', '');
+    
+    // If it spans multiple lines, only take the first line (the status value)
+    return value.split('\n')[0].trim();
+  };
+
+  const status = extractValue("Defect Status")?.toUpperCase() || "UNKNOWN";
+  const action = extractValue("Recommended Action")?.toUpperCase() || "UNKNOWN";
+  const probability = extractValue("Failure Probability") || "N/A";
+
+  return { status, action, probability };
+}
+
+    // ---------- Backoff fetch helper ----------
+    async function fetchWithBackoff(url, options) {
+      const MAX_RETRIES = 5;
+      const INITIAL_DELAY_MS = 1000;
+      for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
+        try {
+          const res = await fetch(url, options);
+          // if not a rate-limit 429, return it (caller will check res.ok)
+          if (res.status !== 429) return res;
+          console.warn(`Rate limited (429). Attempt ${attempt + 1}`);
+        } catch (err) {
+          console.warn(`Fetch attempt ${attempt + 1} failed:`, err);
+        }
+        // exponential backoff + jitter
+        const delay = INITIAL_DELAY_MS * Math.pow(2, attempt) + Math.floor(Math.random() * 500);
+        await new Promise(r => setTimeout(r, delay));
+      }
+      throw new Error("Max retries reached");
+    }
+
+    // ---------- Run defect analysis ----------
+    async function runDefectAnalysis() {
+      const name = document.getElementById("item-name").value.trim();
+      const desc = document.getElementById("defect-description").value.trim();
+      const output = document.getElementById("results-output");
+      const btn = document.getElementById("run-button");
+
+      if (!isAuthReady) {
+        output.innerHTML = `<p class="text-yellow-400">Please wait for authentication to complete...</p>`;
+        return;
+      }
+      if (!name || !desc) {
+        output.innerHTML = `<p class="text-red-400">Please fill product name and defect description.</p>`;
+        return;
+      }
+      if (!uploadedImageBase64) {
+        output.innerHTML = `<p class="text-red-400">Please upload a reference image (max 1MB).</p>`;
+        return;
+      }
+
+      btn.disabled = true;
+      btn.innerHTML = `Analyzing...`;
+
+      // Change the System Prompt to enforce a simpler BOLD format
+const systemPrompt = `You are an AI Quality Control Analyst specialized in manufacturing. Provide a concise report in this exact format, ensuring the response is always a single block of text:
+**Defect Status:** **DETECTED/NO DEFECT/UNCLEAR**
+**Assessment:** <short reason/observations, including image observations if relevant>
+**Failure Probability:** **NN%**
+**Recommended Action:** **REJECT/REWORK/PASS/FURTHER TESTING**`;
+
+      const payload = {
+  contents: [
+    {
+      role: "user",
+      parts: [
+        { text: `${systemPrompt}\n\nProduct: ${name}\nIssue: ${desc}` },
+        {
+          inlineData: {
+            mimeType: uploadedImageBase64.match(/^data:(.*);base64/)?.[1] || "image/jpeg",
+            data: uploadedImageBase64.split(",")[1],
+          },
+        },
+      ],
+    },
+  ],
+};
+
+
+      try {
+        const res = await fetchWithBackoff(API_URL, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+
+        if (!res.ok) {
+          // give a clear error message including status for debugging
+          const text = await res.text().catch(() => "");
+          throw new Error(`API responded ${res.status} ${res.statusText}: ${text}`);
+        }
+
+        const data = await res.json();
+        const aiText = data?.candidates?.[0]?.content?.parts?.[0]?.text || "No valid response from AI.";
+        const { status, action, probability } = parseDefectData(aiText);
+
+        // Save result to Firestore (non-blocking)
+        saveDefectRecord(name, desc, aiText, status, action, probability);
+
+        const color = (status === "DETECTED") ? "bg-red-600" : ((status === "NO DEFECT" || status === "PASS") ? "bg-green-600" : "bg-yellow-600");
+
+        output.innerHTML = `
+          <div class="p-6 rounded-xl ${color} text-white font-extrabold text-xl mb-4 text-center">
+            Defect Status: ${escapeHtml(status)}
+          </div>
+          <div class="bg-gray-800 p-6 rounded-xl text-gray-300">
+            <h3 class="text-lg font-semibold mb-2">AI Analyst Report</h3>
+            <div class="prose prose-invert max-w-none text-sm">${escapeHtml(aiText).replace(/\n/g, "<br>")}</div>
+            <p class="mt-4 text-sm text-gray-400 border-t border-gray-700 pt-3">
+              Reference: <a href="${QUALITY_STANDARD_URL}" target="_blank" class="text-blue-400 underline">ISO 9001</a>
+            </p>
+          </div>
+        `;
+      } catch (err) {
+        console.error("Analysis error:", err);
+        output.innerHTML = `<p class="text-red-400">Analysis failed: ${escapeHtml(err.message)}</p>`;
+      } finally {
+        btn.disabled = false;
+        btn.innerHTML = `Run Analysis`;
+      }
+    }
+
+    // ---------- Image upload ----------
+    function handleImageUpload(e) {
+      const file = e.target.files?.[0];
+      if (!file) {
+        uploadedImageBase64 = null;
+        document.getElementById("image-preview").classList.add("hidden");
+        document.getElementById("image-upload-error").textContent = "";
+        return;
+      }
+      // Validate size (1MB)
+      if (file.size > 1024 * 1024) {
+        document.getElementById("image-upload-error").textContent = "Image must be less than 1MB.";
+        uploadedImageBase64 = null;
+        document.getElementById("image-preview").classList.add("hidden");
+        return;
+      } else {
+        document.getElementById("image-upload-error").textContent = "";
+      }
+      const reader = new FileReader();
+      reader.onload = (ev) => {
+        uploadedImageBase64 = ev.target.result;
+        const preview = document.getElementById("image-preview");
+        preview.src = uploadedImageBase64;
+        preview.classList.remove("hidden");
+      };
+      reader.readAsDataURL(file);
+    }
+
+    // ---------- Small utility to escape HTML for any user-supplied text ----------
+    function escapeHtml(str) {
+      if (!str && str !== "") return "";
+      return String(str)
+        .replaceAll("&", "&amp;")
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;")
+        .replaceAll('"', "&quot;")
+        .replaceAll("'", "&#39;");
+    }
+
+    // ---------- DOM event wiring ----------
+    document.addEventListener("DOMContentLoaded", () => {
+      initializeFirebase();
+      const runButton = document.getElementById("run-button");
+      if (runButton) runButton.addEventListener("click", runDefectAnalysis);
+      const imageUpload = document.getElementById("image-upload");
+      if (imageUpload) imageUpload.addEventListener("change", handleImageUpload);
+    });
+  </script>
+
+  <style>
+    @import url("https://fonts.googleapis.com/css2?family=Inter:wght@300;400;600;700&display=swap");
+    body { font-family: "Inter", sans-serif; }
+  </style>
+</head>
+
+<body class="bg-gray-900 min-h-screen p-6 text-gray-100">
+  <div class="max-w-6xl mx-auto">
+    <header class="text-center mb-8">
+      <h1 class="text-4xl font-extrabold mb-2">AI-Based Defect Detection in Manufacturing</h1>
+      <p class="text-sky-400 text-lg">Vision-Powered Quality Control System</p>
+      <p id="user-id-display" class="text-xs text-gray-500 mt-2">User ID: N/A</p>
+    </header>
+
+    <main class="grid lg:grid-cols-3 gap-8">
+      <!-- Input Panel -->
+      <div class="bg-gray-800 p-6 rounded-xl shadow-xl">
+        <h2 class="text-xl font-semibold mb-4 border-b border-gray-700 pb-2">1. Define Inspection</h2>
+        <label class="block mb-2 text-sm">Product Name</label>
+        <input id="item-name" class="w-full mb-3 p-2 bg-gray-700 rounded text-white" placeholder="e.g., Plastic Bottle" />
+
+        <label class="block mb-2 text-sm">Defect Description</label>
+        <textarea id="defect-description" rows="3" class="w-full p-2 bg-gray-700 rounded mb-3 text-white" placeholder="e.g., missing cap"></textarea>
+
+        <label class="block mb-2 text-sm">Upload Image (max 1MB)</label>
+        <input type="file" id="image-upload" accept="image/*" class="mb-2 text-sm text-gray-300" />
+        <p id="image-upload-error" class="text-red-400 text-xs h-4"></p>
+        <img id="image-preview" class="hidden mt-3 rounded-lg h-40 object-contain border border-gray-700" />
+
+        <button id="run-button" class="mt-4 w-full bg-sky-600 hover:bg-sky-700 p-3 rounded-lg font-bold transition">Run Analysis</button>
+      </div>
+
+      <!-- AI Report -->
+      <div class="bg-gray-800 p-6 rounded-xl shadow-xl lg:col-span-2">
+        <h2 class="text-xl font-semibold mb-4 border-b border-gray-700 pb-2">2. AI Report</h2>
+        <div id="results-output" class="text-gray-400 text-center">Awaiting analysis...</div>
+      </div>
+
+      <!-- History -->
+      <div class="bg-gray-800 p-6 rounded-xl shadow-xl lg:col-span-3">
+        <h2 class="text-xl font-semibold mb-4 border-b border-gray-700 pb-2">3. Inspection History</h2>
+        <div id="history-list" class="max-h-80 overflow-y-auto text-sm">
+          <p class="text-gray-400 text-center py-4">Loading inspection history...</p>
+        </div>
+      </div>
+    </main>
+  </div>
+</body>
+</html>
